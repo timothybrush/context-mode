@@ -1824,41 +1824,43 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
     }
   }
 
-  test("#1424: a compaction during the VACUUM of an old store stops it and gets its state block; a hook whose write has a spool lets it run", async () => {
-    const s = sid();
-    await handleHook("claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "fix the flaky login test" }), env);
-    await waitRows("SELECT seq FROM events WHERE session_id = ?", [s], 1);
-    const bash = { hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "ls" }, tool_response: { stdout: "a", stderr: "" } };
-    assert.equal((await whileVacuum1424(["claude-code", payload(s, bash)])).stopped, false);
-    const { out, stopped } = await whileVacuum1424(["claude-code", payload(s, { hook_event_name: "SessionStart", source: "compact" })]);
-    const text = context(out);
-    assert.ok(text !== null && isStateBlock(text) && text.includes("fix the flaky login test"), String(text));
-    assert.equal(stopped, true);
-    assert.equal(query("SELECT 1 FROM meta WHERE key = ?", COMPACTED_META_PREFIX + s).length, 1, "the boundary recall needs");
+  describe("ADR-0028 D6: a compaction during the VACUUM", () => {
+    test("#1424: a compaction during the VACUUM of an old store stops it and gets its state block; a hook whose write has a spool lets it run", async () => {
+      const s = sid();
+      await handleHook("claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "fix the flaky login test" }), env);
+      await waitRows("SELECT seq FROM events WHERE session_id = ?", [s], 1);
+      const bash = { hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "ls" }, tool_response: { stdout: "a", stderr: "" } };
+      assert.equal((await whileVacuum1424(["claude-code", payload(s, bash)])).stopped, false);
+      const { out, stopped } = await whileVacuum1424(["claude-code", payload(s, { hook_event_name: "SessionStart", source: "compact" })]);
+      const text = context(out);
+      assert.ok(text !== null && isStateBlock(text) && text.includes("fix the flaky login test"), String(text));
+      assert.equal(stopped, true);
+      assert.equal(query("SELECT 1 FROM meta WHERE key = ?", COMPACTED_META_PREFIX + s).length, 1, "the boundary recall needs");
 
-    const g = sid();
-    await handleHook("gemini", payload(g, { hook_event_name: "BeforeAgent", prompt: "rename the config loader" }), env);
-    await waitRows("SELECT seq FROM events WHERE session_id = ?", [g], 1);
-    await whileVacuum1424(["gemini", payload(g, { hook_event_name: "PreCompress" })]);
-    assert.equal(query("SELECT 1 FROM meta WHERE key = ?", PENDING_COMPACT_META_PREFIX + g).length, 1, "flag set");
-    const next = context((await whileVacuum1424(["gemini", payload(g, { hook_event_name: "BeforeAgent", prompt: "go on" })])).out);
-    assert.ok(next !== null && isStateBlock(next) && next.includes("rename the config loader"), String(next));
-    assert.equal(query("SELECT 1 FROM meta WHERE key = ?", PENDING_COMPACT_META_PREFIX + g).length, 0, "flag taken");
-    assert.equal((await whileVacuum1424(["gemini", payload(g, { hook_event_name: "BeforeAgent", prompt: "and again" })])).stopped, false, "no flag, no lock");
-  });
+      const g = sid();
+      await handleHook("gemini", payload(g, { hook_event_name: "BeforeAgent", prompt: "rename the config loader" }), env);
+      await waitRows("SELECT seq FROM events WHERE session_id = ?", [g], 1);
+      await whileVacuum1424(["gemini", payload(g, { hook_event_name: "PreCompress" })]);
+      assert.equal(query("SELECT 1 FROM meta WHERE key = ?", PENDING_COMPACT_META_PREFIX + g).length, 1, "flag set");
+      const next = context((await whileVacuum1424(["gemini", payload(g, { hook_event_name: "BeforeAgent", prompt: "go on" })])).out);
+      assert.ok(next !== null && isStateBlock(next) && next.includes("rename the config loader"), String(next));
+      assert.equal(query("SELECT 1 FROM meta WHERE key = ?", PENDING_COMPACT_META_PREFIX + g).length, 0, "flag taken");
+      assert.equal((await whileVacuum1424(["gemini", payload(g, { hook_event_name: "BeforeAgent", prompt: "and again" })])).stopped, false, "no flag, no lock");
+    });
 
-  // The wait for the lock takes the run's drain time, and a run past that applies one spooled row only.
-  test("#1424: a compaction that stopped the VACUUM has every row spooled meanwhile in its state block", async () => {
-    const s = sid();
-    const ups = (prompt) => ["claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt })];
-    await handleHook(...ups("rename the config loader"), env);
-    await waitRows("SELECT seq FROM events WHERE session_id = ?", [s], 1);
-    const spooled = ["fix the flaky login test", "port the billing export", "document the retry policy"];
-    for (const prompt of spooled) assert.equal((await whileVacuum1424(ups(prompt))).stopped, false);
-    assert.equal(query("SELECT 1 FROM events WHERE session_id = ?", s).length, 1, "the other rows wait in the spool");
-    const compact = ["claude-code", payload(s, { hook_event_name: "SessionStart", source: "compact" })];
-    const text = context((await whileVacuum1424(compact, performance.now() - SPOOL_DRAIN_MS)).out);
-    assert.ok(text !== null && spooled.every((prompt) => text.includes(prompt)), String(text));
+    // The wait for the lock takes the run's drain time, and a run past that applies one spooled row only.
+    test("#1424: a compaction that stopped the VACUUM has every row spooled meanwhile in its state block", async () => {
+      const s = sid();
+      const ups = (prompt) => ["claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt })];
+      await handleHook(...ups("rename the config loader"), env);
+      await waitRows("SELECT seq FROM events WHERE session_id = ?", [s], 1);
+      const spooled = ["fix the flaky login test", "port the billing export", "document the retry policy"];
+      for (const prompt of spooled) assert.equal((await whileVacuum1424(ups(prompt))).stopped, false);
+      assert.equal(query("SELECT 1 FROM events WHERE session_id = ?", s).length, 1, "the other rows wait in the spool");
+      const compact = ["claude-code", payload(s, { hook_event_name: "SessionStart", source: "compact" })];
+      const text = context((await whileVacuum1424(compact, performance.now() - SPOOL_DRAIN_MS)).out);
+      assert.ok(text !== null && spooled.every((prompt) => text.includes(prompt)), String(text));
+    });
   });
 
   test("[M4] GP6/no-resume-hint-mid-session: a prompt with no compact signal is allow", async () => {
@@ -2227,19 +2229,21 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
     assert.equal(decisionsOf(s).length, 1);
   });
 
-  // #1424 D-1424-UPKEEP-1: the VACUUM of an old store starts while the user thinks about the question, so its lock meets the
-  // labels when the hook keeps them and when the next prompt takes them. Neither write has a spool.
-  test("#1424: an option offered and taken during the VACUUM of an old store is a decision row", async () => {
-    const s = sid();
-    await handleHook("claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "can we release?" }), env);
-    const [first] = await waitRows("SELECT seq FROM events WHERE session_id = ? AND kind = 'prompt'", [s], 1);
-    await whileVacuum1424(["claude-code", ask(s, "", QUESTIONS)]);
-    const key = DECISION_SOURCE + ":" + DECISION_OPTION_KEY + ":" + s;
-    assert.equal((await waitRows("SELECT 1 FROM meta WHERE key = ?", [key], 1)).length, 1, "the labels are kept");
-    await whileVacuum1424(["claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "ship it" })]);
-    await waitRows("SELECT 1 FROM events WHERE session_id = ? AND kind = 'decision'", [s], 1);
-    assert.deepEqual(decisionsOf(s), [{ key: DECISION_OPTION_KEY, body: "A: Ship it\nref: #" + first.seq, tool: "AskUserQuestion", ok: 1 }]);
-    assert.equal(query("SELECT 1 FROM meta WHERE key = ?", key).length, 0, "the offer is gone");
+  describe("ADR-0028 D6: a decision during the VACUUM", () => {
+    // #1424 D-1424-UPKEEP-1: the VACUUM of an old store starts while the user thinks about the question, so its lock meets the
+    // labels when the hook keeps them and when the next prompt takes them. Neither write has a spool.
+    test("#1424: an option offered and taken during the VACUUM of an old store is a decision row", async () => {
+      const s = sid();
+      await handleHook("claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "can we release?" }), env);
+      const [first] = await waitRows("SELECT seq FROM events WHERE session_id = ? AND kind = 'prompt'", [s], 1);
+      await whileVacuum1424(["claude-code", ask(s, "", QUESTIONS)]);
+      const key = DECISION_SOURCE + ":" + DECISION_OPTION_KEY + ":" + s;
+      assert.equal((await waitRows("SELECT 1 FROM meta WHERE key = ?", [key], 1)).length, 1, "the labels are kept");
+      await whileVacuum1424(["claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "ship it" })]);
+      await waitRows("SELECT 1 FROM events WHERE session_id = ? AND kind = 'decision'", [s], 1);
+      assert.deepEqual(decisionsOf(s), [{ key: DECISION_OPTION_KEY, body: "A: Ship it\nref: #" + first.seq, tool: "AskUserQuestion", ok: 1 }]);
+      assert.equal(query("SELECT 1 FROM meta WHERE key = ?", key).length, 0, "the offer is gone");
+    });
   });
 
   test("[M4] option offered, next prompt is prose: no decision row, offer gone", async () => {

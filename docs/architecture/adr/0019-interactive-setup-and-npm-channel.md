@@ -177,3 +177,5 @@ On 2026-10-22 the owner delegated the npm decisions to the assistant acting as p
 Closed: O2 by D3, O3 by D4.
 
 Consequences of D3 for S-HOOK: the measured overhead (47.8 ms minus 31.7 ms = 16.1 ms on one noisy host, Post hook) is above 15 ms. The re-run on a quiet host and on each supported Node major decides; the cut of `hook.mjs` work (155 KB bundle, git lookup) continues in parallel. Doctor D5 and the setup verify step judge the overhead, not the wall time.
+
+Amendment to D3 (2027-01-02, [D-CI-D3-PACE-1](../DEVIATIONS.md)): the rule and its 15 ms stay, and so does the 18 ms bound of the CI check on Windows with Node 24. That check read the speed of the runner: 4 of 44 jobs failed with no change to the hook. On that leg each round now also starts a fixed reference script, and its cost on the runner is divided out. One look decides. The setup verify step, doctor D5 and every other CI leg measure as before.

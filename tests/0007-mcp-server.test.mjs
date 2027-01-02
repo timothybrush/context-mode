@@ -959,70 +959,72 @@ describe("ADR-0007 call shape on every host", () => {
     await client.close();
   });
 
-  // #1424 D-1424-UPKEEP-1: a store kept every page it ever used, and nothing bounded its journal text. After the first reply the server takes the old long tool text the size cap has no room for and gives the space
-  // back to the disk, with no setting; every row, every recent text and every source inside the rule stays.
-  test("#1424 claude-code: after the first reply a store over the size cap gives the space of its old tool text back to the disk; recent rows stay and ctx_purge shrinks it again", { timeout: 240000 }, async (t) => {
-    const [live, expired, rows] = [10, 10, 10];
-    const s = seed1524(live, expired, rows, "h1424");
-    const size = () => statSync(s.dbPath).size;
-    const db = new DatabaseSync(s.dbPath, { timeout: C.DB_TIMEOUT_MS });
-    t.after(() => { if (db.isOpen) db.close(); });
-    const old = Date.now() - (C.RETENTION_IDLE_DAYS + 10) * C.MS_PER_DAY;
-    const ev = db.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, key, ok, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at) VALUES (?, ?, 'claude-code', 'cmd', 'Bash', 'Bash:make', 1, ?, ?, 1, ?, 10, ?, ?)");
-    const text = "journal text ".repeat(5000); // 65 KB
-    const fill = (sid, n, at) => { db.exec("BEGIN"); for (let i = 0; i < n; i++) ev.run(sid, s.dir, text.length, text, text.length, at, at); db.exec("COMMIT"); };
-    fill("s-old", 1000, old);
-    const room = 4e6; // what the cap leaves for the journal: the starts of the old texts, and a few whole ones
-    db.prepare("INSERT INTO sources(session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts) VALUES ('s-cap', ?, 'claude-code', 'content', 'cap', ?, 0, ?, '1970-01-01T00:00:00Z', ?)").run(s.dir, C.RETENTION_SIZE_CAP_BYTES - room, Date.now(), Date.now());
-    fill("s-1524", 5, Date.now() - 60000);
-    db.exec("PRAGMA wal_checkpoint(PASSIVE)");
-    const before = size();
-    assert.ok(before > 60e6, `${before} B`);
-    const until = async (ok) => { for (const end = Date.now() + 90000; !ok() && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50)); }; // each slice is flushed: a Windows CI disk takes 12 s for 26 MB
-    const client = spawnBundle(join(bundleDir, "server.mjs"), s.env, ["--agent", "claude-code"], { cwd: s.dir });
-    t.after(() => client.kill());
-    await client.request("server/discover", { _meta: CC_ENVELOPE });
-    const call = async (name, args) => {
-      const r = await client.request("tools/call", { name, arguments: args, _meta: CC_ENVELOPE });
+  describe("ADR-0028 D5: a running server gives the space back after a reply, and a purge does too", () => {
+    // #1424 D-1424-UPKEEP-1: a store kept every page it ever used, and nothing bounded its journal text. After the first reply the server takes the old long tool text the size cap has no room for and gives the space
+    // back to the disk, with no setting; every row, every recent text and every source inside the rule stays.
+    test("#1424 claude-code: after the first reply a store over the size cap gives the space of its old tool text back to the disk; recent rows stay and ctx_purge shrinks it again", { timeout: 240000 }, async (t) => {
+      const [live, expired, rows] = [10, 10, 10];
+      const s = seed1524(live, expired, rows, "h1424");
+      const size = () => statSync(s.dbPath).size;
+      const db = new DatabaseSync(s.dbPath, { timeout: C.DB_TIMEOUT_MS });
+      t.after(() => { if (db.isOpen) db.close(); });
+      const old = Date.now() - (C.RETENTION_IDLE_DAYS + 10) * C.MS_PER_DAY;
+      const ev = db.prepare("INSERT INTO events(session_id, worktree, agent, kind, tool, key, ok, bytes, body, turn, sandbox_bytes, returned_bytes, created_at, accessed_at) VALUES (?, ?, 'claude-code', 'cmd', 'Bash', 'Bash:make', 1, ?, ?, 1, ?, 10, ?, ?)");
+      const text = "journal text ".repeat(5000); // 65 KB
+      const fill = (sid, n, at) => { db.exec("BEGIN"); for (let i = 0; i < n; i++) ev.run(sid, s.dir, text.length, text, text.length, at, at); db.exec("COMMIT"); };
+      fill("s-old", 1000, old);
+      const room = 4e6; // what the cap leaves for the journal: the starts of the old texts, and a few whole ones
+      db.prepare("INSERT INTO sources(session_id, worktree, agent, kind, label, bytes_total, chunk_count, created_ts, created_at, accessed_ts) VALUES ('s-cap', ?, 'claude-code', 'content', 'cap', ?, 0, ?, '1970-01-01T00:00:00Z', ?)").run(s.dir, C.RETENTION_SIZE_CAP_BYTES - room, Date.now(), Date.now());
+      fill("s-1524", 5, Date.now() - 60000);
+      db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+      const before = size();
+      assert.ok(before > 60e6, `${before} B`);
+      const until = async (ok) => { for (const end = Date.now() + 90000; !ok() && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50)); }; // each slice is flushed: a Windows CI disk takes 12 s for 26 MB
+      const client = spawnBundle(join(bundleDir, "server.mjs"), s.env, ["--agent", "claude-code"], { cwd: s.dir });
+      t.after(() => client.kill());
+      await client.request("server/discover", { _meta: CC_ENVELOPE });
+      const call = async (name, args) => {
+        const r = await client.request("tools/call", { name, arguments: args, _meta: CC_ENVELOPE });
+        assert.notEqual(r.isError, true, r.content[0].text);
+        return r.content[0].text;
+      };
+      await call("ctx_execute", { language: "javascript", code: "console.log('r1424')" });
+      await until(() => size() < before / 8);
+      assert.ok(size() < before / 8, `context.db is ${size()} B, ${before} B before`);
+      const olds = db.prepare("SELECT COUNT(*) AS n, SUM(body LIKE 'journal text %no longer stored%') AS gone, SUM(key = 'Bash:make' AND sandbox_bytes > 0) AS whole FROM events WHERE session_id = 's-old'").get();
+      assert.ok(olds.gone >= 950 && olds.gone < 1000, `${olds.gone} of 1000 old texts shortened: the cap has room for the rest`);
+      assert.deepEqual([olds.n, olds.whole], [1000, 1000], "every old row keeps its key and counters");
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM events WHERE session_id = 's-1524' AND octet_length(body) = ?").get(text.length).n, 5, "recent journal text stays");
+      const kept = { live, liveChunks: live * rows, liveUnits: live * rows, liveTri: live * rows, orphanChunks: 0, orphanUnits: 0 };
+      assert.deepEqual(read1524(s.dbPath), { expired: 0, ...kept, goneTri: 0 });
+      assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
+
+      fill("s-1524", 1000, Date.now() - 60000);
+      db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+      const full = size();
+      assert.ok(full > 60e6, `${full} B`);
+      await call("ctx_purge", { session: "s-1524" });
+      await until(() => size() < full / 6);
+      assert.ok(size() < full / 6, `context.db is ${size()} B after the purge, ${full} B before`);
+      await client.close();
+    });
+
+    // The purge had deleted its rows; only the plan of the upkeep after it read the owner files.
+    test("#1424 claude-code: ctx_purge answers with what it deleted when the owner files cannot be read", async (t) => {
+      const s = seed1524(2, 0, 1, "h1424-owners");
+      const client = spawnBundle(join(bundleDir, "server.mjs"), s.env, ["--agent", "claude-code"], { cwd: s.dir });
+      t.after(() => client.kill());
+      await client.request("server/discover", { _meta: CC_ENVELOPE });
+      const call = (name, args) => client.request("tools/call", { name, arguments: args, _meta: CC_ENVELOPE });
+      await call("ctx_execute", { language: "javascript", code: "console.log('r1424')" });
+      const owners = join(s.dbPath, "..", "owners");
+      rmSync(owners, { recursive: true });
+      writeFileSync(owners, "");
+      const r = await call("ctx_purge", { session: "s-1524" });
       assert.notEqual(r.isError, true, r.content[0].text);
-      return r.content[0].text;
-    };
-    await call("ctx_execute", { language: "javascript", code: "console.log('r1424')" });
-    await until(() => size() < before / 8);
-    assert.ok(size() < before / 8, `context.db is ${size()} B, ${before} B before`);
-    const olds = db.prepare("SELECT COUNT(*) AS n, SUM(body LIKE 'journal text %no longer stored%') AS gone, SUM(key = 'Bash:make' AND sandbox_bytes > 0) AS whole FROM events WHERE session_id = 's-old'").get();
-    assert.ok(olds.gone >= 950 && olds.gone < 1000, `${olds.gone} of 1000 old texts shortened: the cap has room for the rest`);
-    assert.deepEqual([olds.n, olds.whole], [1000, 1000], "every old row keeps its key and counters");
-    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM events WHERE session_id = 's-1524' AND octet_length(body) = ?").get(text.length).n, 5, "recent journal text stays");
-    const kept = { live, liveChunks: live * rows, liveUnits: live * rows, liveTri: live * rows, orphanChunks: 0, orphanUnits: 0 };
-    assert.deepEqual(read1524(s.dbPath), { expired: 0, ...kept, goneTri: 0 });
-    assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check, "ok");
-
-    fill("s-1524", 1000, Date.now() - 60000);
-    db.exec("PRAGMA wal_checkpoint(PASSIVE)");
-    const full = size();
-    assert.ok(full > 60e6, `${full} B`);
-    await call("ctx_purge", { session: "s-1524" });
-    await until(() => size() < full / 6);
-    assert.ok(size() < full / 6, `context.db is ${size()} B after the purge, ${full} B before`);
-    await client.close();
-  });
-
-  // The purge had deleted its rows; only the plan of the upkeep after it read the owner files.
-  test("#1424 claude-code: ctx_purge answers with what it deleted when the owner files cannot be read", async (t) => {
-    const s = seed1524(2, 0, 1, "h1424-owners");
-    const client = spawnBundle(join(bundleDir, "server.mjs"), s.env, ["--agent", "claude-code"], { cwd: s.dir });
-    t.after(() => client.kill());
-    await client.request("server/discover", { _meta: CC_ENVELOPE });
-    const call = (name, args) => client.request("tools/call", { name, arguments: args, _meta: CC_ENVELOPE });
-    await call("ctx_execute", { language: "javascript", code: "console.log('r1424')" });
-    const owners = join(s.dbPath, "..", "owners");
-    rmSync(owners, { recursive: true });
-    writeFileSync(owners, "");
-    const r = await call("ctx_purge", { session: "s-1524" });
-    assert.notEqual(r.isError, true, r.content[0].text);
-    assert.equal(read1524(s.dbPath).live, 0);
-    await client.close();
+      assert.equal(read1524(s.dbPath).live, 0);
+      await client.close();
+    });
   });
 
   test("#1398 claude-code: a call inside the project completes in one round (no roots round trip)", async (t) => {
